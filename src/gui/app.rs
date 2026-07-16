@@ -367,8 +367,27 @@ impl eframe::App for ResidentHunterApp {
             });
         });
 
-        // Central panel: table
+        // Central panel: table (or a contextual empty-state when there's nothing to show)
         egui::CentralPanel::default().show(ctx, |ui| {
+            if self.sorted_indices.is_empty() {
+                let msg = match &self.parse_state {
+                    ParseState::Idle => "Open an $MFT file to scan for resident data.",
+                    ParseState::Parsing { .. } => "Scanning\u{2026}",
+                    ParseState::Done { .. } => {
+                        if self.entries.is_empty() {
+                            "No resident data found in this $MFT."
+                        } else {
+                            "No entries match the current filters."
+                        }
+                    }
+                    ParseState::Error(_) => "Scan failed \u{2014} see the status bar above.",
+                };
+                ui.centered_and_justified(|ui| {
+                    ui.weak(msg);
+                });
+                return;
+            }
+
             let prev_sort_col = self.sort_column;
             let prev_sort_asc = self.sort_ascending;
 

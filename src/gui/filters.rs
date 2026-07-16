@@ -86,20 +86,26 @@ impl FilterState {
                 changed = true;
             }
 
-            ui.label("Min Size:");
+            ui.label("Min Size:").on_hover_text("Minimum resident data size, in bytes");
             let min_response = ui.add(
                 egui::TextEdit::singleline(&mut self.min_size).desired_width(60.0),
             );
             if min_response.changed() {
                 changed = true;
             }
+            if !self.min_size.is_empty() && self.min_size.parse::<u32>().is_err() {
+                ui.colored_label(egui::Color32::RED, "not a number");
+            }
 
-            ui.label("Max Size:");
+            ui.label("Max Size:").on_hover_text("Maximum resident data size, in bytes");
             let max_response = ui.add(
                 egui::TextEdit::singleline(&mut self.max_size).desired_width(60.0),
             );
             if max_response.changed() {
                 changed = true;
+            }
+            if !self.max_size.is_empty() && self.max_size.parse::<u32>().is_err() {
+                ui.colored_label(egui::Color32::RED, "not a number");
             }
 
             if ui.button("Clear").clicked() {

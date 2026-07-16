@@ -234,7 +234,7 @@ fn extract_extension_dotted(filename: &str) -> String {
 }
 
 /// Parse a USN_RECORD_V2 at the given offset.
-fn parse_usn_v2(data: &[u8], offset: usize, _record_len: usize) -> Result<UsnRecord> {
+fn parse_usn_v2(data: &[u8], offset: usize, record_len: usize) -> Result<UsnRecord> {
     // V2 layout:
     // 0:  RecordLength (4)
     // 4:  MajorVersion (2)
@@ -268,11 +268,12 @@ fn parse_usn_v2(data: &[u8], offset: usize, _record_len: usize) -> Result<UsnRec
     let parent_entry_number = parent_ref & 0x0000_FFFF_FFFF_FFFF;
     let parent_sequence_number = (parent_ref >> 48) as u16;
 
-    // Read filename (UTF-16LE)
+    // Read filename (UTF-16LE). Bound by record_len so a short record can't read
+    // filename bytes belonging to the following record.
     let name_start = offset + file_name_offset;
     let name_end = name_start + file_name_length;
-    if name_end > data.len() {
-        return Err(ReaperError::UsnParse("Filename extends beyond data".into()));
+    if name_end > data.len() || name_end > offset + record_len {
+        return Err(ReaperError::UsnParse("Filename extends beyond record".into()));
     }
     let name = decode_utf16le(&data[name_start..name_end]);
     let extension = extract_extension_dotted(&name);
@@ -296,7 +297,7 @@ fn parse_usn_v2(data: &[u8], offset: usize, _record_len: usize) -> Result<UsnRec
 
 /// Parse a USN_RECORD_V3 at the given offset.
 /// V3 uses 128-bit file references instead of 64-bit.
-fn parse_usn_v3(data: &[u8], offset: usize, _record_len: usize) -> Result<UsnRecord> {
+fn parse_usn_v3(data: &[u8], offset: usize, record_len: usize) -> Result<UsnRecord> {
     // V3 layout:
     // 0:  RecordLength (4)
     // 4:  MajorVersion (2)
@@ -313,7 +314,10 @@ fn parse_usn_v3(data: &[u8], offset: usize, _record_len: usize) -> Result<UsnRec
     // 74: FileNameOffset (2)
     // 76: FileName (variable, UTF-16LE)
 
-    if offset + 76 > data.len() {
+    // A V3 header is 76 bytes. The main-loop gate only enforces >= 60, so reject
+    // a V3 record whose own record_len can't cover the header here — otherwise the
+    // reads below would pull fields from the next record.
+    if record_len < 76 || offset + 76 > data.len() {
         return Err(ReaperError::UsnParse("V3 record too short".into()));
     }
 
@@ -336,8 +340,8 @@ fn parse_usn_v3(data: &[u8], offset: usize, _record_len: usize) -> Result<UsnRec
 
     let name_start = offset + file_name_offset;
     let name_end = name_start + file_name_length;
-    if name_end > data.len() {
-        return Err(ReaperError::UsnParse("V3 filename extends beyond data".into()));
+    if name_end > data.len() || name_end > offset + record_len {
+        return Err(ReaperError::UsnParse("V3 filename extends beyond record".into()));
     }
     let name = decode_utf16le(&data[name_start..name_end]);
     let extension = extract_extension_dotted(&name);
@@ -381,3 +385,63 @@ fn skip_zeros(data: &[u8], mut offset: usize) -> usize {
 }
 
 // Little-endian byte readers and UTF-16LE decoding are shared via `super::bytes`.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// "AB" in UTF-16LE.
+    const AB: [u8; 4] = [0x41, 0x00, 0x42, 0x00];
+
+    fn v2_record(record_len: u32, fnl: u16, fno: u16, name: &[u8], buf_len: usize) -> Vec<u8> {
+        let mut b = vec![0u8; buf_len];
+        b[0..4].copy_from_slice(&record_len.to_le_bytes());
+        b[4..6].copy_from_slice(&2u16.to_le_bytes());
+        b[56..58].copy_from_slice(&fnl.to_le_bytes());
+        b[58..60].copy_from_slice(&fno.to_le_bytes());
+        let ns = fno as usize;
+        b[ns..ns + name.len()].copy_from_slice(name);
+        b
+    }
+
+    fn v3_record(record_len: u32, fnl: u16, fno: u16, name: &[u8], buf_len: usize) -> Vec<u8> {
+        let mut b = vec![0u8; buf_len];
+        b[0..4].copy_from_slice(&record_len.to_le_bytes());
+        b[4..6].copy_from_slice(&3u16.to_le_bytes());
+        b[72..74].copy_from_slice(&fnl.to_le_bytes());
+        b[74..76].copy_from_slice(&fno.to_le_bytes());
+        let ns = fno as usize;
+        b[ns..ns + name.len()].copy_from_slice(name);
+        b
+    }
+
+    #[test]
+    fn v2_parses_valid_record() {
+        let b = v2_record(64, 4, 60, &AB, 64);
+        let r = parse_usn_v2(&b, 0, 64).expect("valid v2");
+        assert_eq!(r.name, "AB");
+    }
+
+    #[test]
+    fn v2_rejects_name_beyond_record() {
+        // Name would extend past record_len (62) into the next record, though the
+        // buffer itself is large enough — must be rejected, not misparsed.
+        let b = v2_record(62, 8, 60, &AB, 128);
+        assert!(parse_usn_v2(&b, 0, 62).is_err());
+    }
+
+    #[test]
+    fn v3_rejects_record_len_below_header() {
+        // record_len 70 < 76-byte V3 header. Buffer is large so only the
+        // record_len gate can trigger the rejection.
+        let b = v3_record(70, 0, 76, &[], 128);
+        assert!(parse_usn_v3(&b, 0, 70).is_err());
+    }
+
+    #[test]
+    fn v3_parses_valid_record() {
+        let b = v3_record(80, 4, 76, &AB, 80);
+        let r = parse_usn_v3(&b, 0, 80).expect("valid v3");
+        assert_eq!(r.name, "AB");
+    }
+}

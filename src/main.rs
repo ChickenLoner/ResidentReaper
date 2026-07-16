@@ -9,7 +9,7 @@ fn main() {
         let args = cli::Cli::parse();
         cli::init_logging(args.verbose);
         if let Err(e) = cli::run(args) {
-            eprintln!("Error: {e}");
+            cli::color::error(&e.to_string());
             std::process::exit(1);
         }
     }

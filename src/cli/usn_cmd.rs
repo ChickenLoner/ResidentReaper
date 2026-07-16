@@ -73,6 +73,12 @@ pub fn run(args: UsnArgs) -> Result<()> {
 
     eprintln!("ResidentReaper - Parsing $J: {}", args.file.display());
 
+    if args.raw && args.mft.is_none() {
+        super::color::warn(
+            "--raw without -m/--mft: parent paths cannot be resolved and will be empty",
+        );
+    }
+
     // Optionally parse MFT: build parent path lookup AND write MFT CSV
     let parent_paths: Vec<Option<PathInfo>> = if let Some(ref mft_path) = args.mft {
         eprintln!("Loading $MFT for path resolution: {}", mft_path.display());
@@ -167,10 +173,10 @@ pub fn run(args: UsnArgs) -> Result<()> {
     pb_collect.finish_and_clear();
     eprintln!("Collected {} records", records.len());
     if stats.skipped > 0 {
-        eprintln!(
-            "Warning: skipped {} malformed/corrupt USN record(s)",
+        super::color::warn(&format!(
+            "skipped {} malformed/corrupt USN record(s)",
             stats.skipped
-        );
+        ));
     }
 
     let has_paths = !parent_paths.is_empty();
@@ -294,7 +300,11 @@ pub fn run(args: UsnArgs) -> Result<()> {
     csv_writer.flush().map_err(|e| crate::core::types::ReaperError::Io(e))?;
     pb_write.finish_and_clear();
 
-    eprintln!("Complete. {} USN records written to {}", n, output.display());
+    super::color::success(&format!(
+        "Complete. {} USN records written to {}",
+        n,
+        output.display()
+    ));
 
     Ok(())
 }

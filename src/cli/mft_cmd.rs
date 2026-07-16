@@ -56,11 +56,11 @@ pub fn run(args: MftArgs) -> Result<()> {
 
     pb.finish_with_message("done");
 
-    eprintln!(
+    super::color::success(&format!(
         "Complete. {} entries written to {}",
         count,
         output.display()
-    );
+    ));
 
     Ok(())
 }

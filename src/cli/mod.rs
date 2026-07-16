@@ -1,17 +1,27 @@
+pub mod color;
 pub mod mft_cmd;
 pub mod usn_cmd;
 
 use std::path::PathBuf;
 
 use chrono::Local;
+use clap::builder::styling::{AnsiColor, Styles};
 use clap::{Parser, Subcommand};
 
 use crate::core::types::Result;
+
+/// Colored help styling (honored by clap when the terminal supports color).
+const HELP_STYLES: Styles = Styles::styled()
+    .header(AnsiColor::Green.on_default().bold())
+    .usage(AnsiColor::Green.on_default().bold())
+    .literal(AnsiColor::Cyan.on_default().bold())
+    .placeholder(AnsiColor::Cyan.on_default());
 
 #[derive(Parser)]
 #[command(
     name = "ResidentReaper",
     version,
+    styles = HELP_STYLES,
     about = "NTFS forensic tool - MFT/USN parser and resident data hunter",
     long_about = "\
 ResidentReaper - A fast NTFS forensic tool written in Rust
@@ -49,6 +59,11 @@ EXAMPLES:
   Launch Resident Hunter GUI with pre-loaded MFT:
     ResidentReaper hunt -f \\$MFT",
     after_help = "\
+GENERAL (all modes):
+  -v, --verbose   Increase logging; repeat up to -vvv. RUST_LOG overrides.
+  --force         Overwrite an existing output file instead of refusing.
+  NO_COLOR env    Set to any value to disable colored output.
+
 OUTPUT DETAILS:
   MFT CSV (34 columns):
     EntryNumber, SequenceNumber, InUse, ParentEntryNumber,

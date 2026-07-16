@@ -68,7 +68,9 @@ fn resolve_full_path(
 
 pub fn run(args: UsnArgs) -> Result<()> {
     let auto_named = args.output.is_none();
-    let output = args.output.unwrap_or_else(|| super::default_output_name("J"));
+    let output = args
+        .output
+        .unwrap_or_else(|| super::default_output_name("J", args.format.extension()));
     super::ensure_writable(&output, args.force)?;
 
     eprintln!("ResidentReaper - Parsing $J: {}", args.file.display());
@@ -83,7 +85,7 @@ pub fn run(args: UsnArgs) -> Result<()> {
     let parent_paths: Vec<Option<PathInfo>> = if let Some(ref mft_path) = args.mft {
         eprintln!("Loading $MFT for path resolution: {}", mft_path.display());
 
-        let mft_output = derive_mft_output_path(&output, auto_named);
+        let mft_output = derive_mft_output_path(&output, auto_named, args.format.extension());
         super::ensure_writable(&mft_output, args.force)?;
         eprintln!("Also writing MFT output to: {}", mft_output.display());
 
@@ -98,7 +100,7 @@ pub fn run(args: UsnArgs) -> Result<()> {
 
         let mft_file = File::create(&mft_output)?;
         let mft_buf = BufWriter::with_capacity(256 * 1024, mft_file);
-        let mut mft_csv_writer = csv::Writer::from_writer(mft_buf);
+        let mut mft_writer = super::output::RowWriter::new(args.format, mft_buf);
 
         let mut path_vec: Vec<Option<PathInfo>> = (0..total as usize).map(|_| None).collect();
         let mut mft_count: u64 = 0;
@@ -129,9 +131,7 @@ pub fn run(args: UsnArgs) -> Result<()> {
             }
 
             let row: MftCsvRow = info.into();
-            mft_csv_writer.serialize(&row).map_err(|e| {
-                crate::core::types::ReaperError::Csv(e.to_string())
-            })?;
+            mft_writer.serialize(&row)?;
 
             mft_count += 1;
             if mft_count % 1000 == 0 {
@@ -141,7 +141,7 @@ pub fn run(args: UsnArgs) -> Result<()> {
             Ok(())
         })?;
 
-        mft_csv_writer.flush().map_err(|e| crate::core::types::ReaperError::Io(e))?;
+        mft_writer.flush()?;
         pb.finish_with_message("done");
         eprintln!("MFT: {} entries written to {}", mft_count, mft_output.display());
 
@@ -275,7 +275,7 @@ pub fn run(args: UsnArgs) -> Result<()> {
     // Write CSV in original chronological order
     let file = File::create(&output)?;
     let buf_writer = BufWriter::with_capacity(256 * 1024, file);
-    let mut csv_writer = csv::Writer::from_writer(buf_writer);
+    let mut writer = super::output::RowWriter::new(args.format, buf_writer);
 
     let pb_write = ProgressBar::new(n as u64);
     pb_write.set_style(
@@ -289,15 +289,13 @@ pub fn run(args: UsnArgs) -> Result<()> {
     // String is moved into the row rather than cloned (n allocations saved).
     for (i, (record, parent_path)) in records.into_iter().zip(resolved_paths).enumerate() {
         let row = UsnCsvRow::from_record(record, parent_path, source_file.clone());
-        csv_writer.serialize(&row).map_err(|e| {
-            crate::core::types::ReaperError::Csv(e.to_string())
-        })?;
+        writer.serialize(&row)?;
         if (i + 1) % 10_000 == 0 {
             pb_write.set_position((i + 1) as u64);
         }
     }
 
-    csv_writer.flush().map_err(|e| crate::core::types::ReaperError::Io(e))?;
+    writer.flush()?;
     pb_write.finish_and_clear();
 
     super::color::success(&format!(
@@ -310,10 +308,14 @@ pub fn run(args: UsnArgs) -> Result<()> {
 }
 
 /// Derive MFT output CSV path alongside the USN output.
-fn derive_mft_output_path(usn_output: &std::path::Path, auto_named: bool) -> std::path::PathBuf {
+fn derive_mft_output_path(
+    usn_output: &std::path::Path,
+    auto_named: bool,
+    ext: &str,
+) -> std::path::PathBuf {
     if auto_named {
         let dir = usn_output.parent().unwrap_or(std::path::Path::new("."));
-        dir.join(super::default_output_name("MFT"))
+        dir.join(super::default_output_name("MFT", ext))
     } else {
         let stem = usn_output
             .file_stem()

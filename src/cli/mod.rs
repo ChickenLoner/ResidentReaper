@@ -1,5 +1,6 @@
 pub mod color;
 pub mod mft_cmd;
+pub mod output;
 pub mod usn_cmd;
 
 use std::path::PathBuf;
@@ -190,6 +191,10 @@ pub struct MftArgs {
     #[arg(long, default_value_t = false)]
     pub allocated_only: bool,
 
+    /// Output format: csv (MFTECmd-compatible) or json (newline-delimited)
+    #[arg(long, value_enum, default_value = "csv")]
+    pub format: output::OutputFormat,
+
     /// Overwrite the output file if it already exists
     #[arg(long, default_value_t = false)]
     pub force: bool,
@@ -213,16 +218,20 @@ pub struct UsnArgs {
     #[arg(long, default_value_t = false)]
     pub raw: bool,
 
+    /// Output format: csv (MFTECmd-compatible) or json (newline-delimited)
+    #[arg(long, value_enum, default_value = "csv")]
+    pub format: output::OutputFormat,
+
     /// Overwrite output file(s) if they already exist
     #[arg(long, default_value_t = false)]
     pub force: bool,
 }
 
 /// Generate a timestamped default output filename.
-/// Format: `yyyyMMddHHmmss_<label>_Output.csv`
-pub fn default_output_name(label: &str) -> PathBuf {
+/// Format: `yyyyMMddHHmmss_<label>_Output.<ext>`
+pub fn default_output_name(label: &str, ext: &str) -> PathBuf {
     let ts = Local::now().format("%Y%m%d%H%M%S");
-    PathBuf::from(format!("{}_{}_Output.csv", ts, label))
+    PathBuf::from(format!("{}_{}_Output.{}", ts, label, ext))
 }
 
 #[derive(clap::Args)]

@@ -16,16 +16,6 @@ pub fn filetime_to_datetime(filetime: u64) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp(secs, nanos)
 }
 
-/// Check if a FILETIME has zero sub-second precision (microsecond zeros).
-/// This is a timestomping indicator — legitimate timestamps usually have non-zero sub-seconds.
-pub fn has_usec_zeros(filetime: u64) -> bool {
-    if filetime == 0 {
-        return false;
-    }
-    // The last 7 digits (100ns ticks within a second) are all zero
-    (filetime % 10_000_000) == 0
-}
-
 /// MFT Entry signature constants.
 pub const SIGNATURE_FILE: [u8; 4] = *b"FILE";
 pub const SIGNATURE_BAAD: [u8; 4] = *b"BAAD";

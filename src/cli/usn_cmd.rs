@@ -69,6 +69,7 @@ fn resolve_full_path(
 pub fn run(args: UsnArgs) -> Result<()> {
     let auto_named = args.output.is_none();
     let output = args.output.unwrap_or_else(|| super::default_output_name("J"));
+    super::ensure_writable(&output, args.force)?;
 
     eprintln!("ResidentReaper - Parsing $J: {}", args.file.display());
 
@@ -77,6 +78,7 @@ pub fn run(args: UsnArgs) -> Result<()> {
         eprintln!("Loading $MFT for path resolution: {}", mft_path.display());
 
         let mft_output = derive_mft_output_path(&output, auto_named);
+        super::ensure_writable(&mft_output, args.force)?;
         eprintln!("Also writing MFT output to: {}", mft_output.display());
 
         let total = mft_parser::get_entry_count(mft_path)?;

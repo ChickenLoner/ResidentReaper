@@ -11,6 +11,7 @@ use super::MftArgs;
 
 pub fn run(args: MftArgs) -> Result<()> {
     let output = args.output.unwrap_or_else(|| super::default_output_name("MFT"));
+    super::ensure_writable(&output, args.force)?;
 
     eprintln!(
         "ResidentReaper - Parsing $MFT: {}",

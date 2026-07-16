@@ -87,6 +87,18 @@ pub struct Cli {
     pub verbose: u8,
 }
 
+/// Refuse to overwrite an existing output file unless `force` is set.
+/// Protects prior forensic output from being silently clobbered.
+pub fn ensure_writable(path: &std::path::Path, force: bool) -> Result<()> {
+    if !force && path.exists() {
+        return Err(crate::core::types::ReaperError::Other(format!(
+            "output file already exists: {} (use --force to overwrite)",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Initialize the logger from the `-v` count. `RUST_LOG` still overrides if set.
 pub fn init_logging(verbose: u8) {
     let level = match verbose {
@@ -162,6 +174,10 @@ pub struct MftArgs {
     /// Only output allocated (in-use) entries
     #[arg(long, default_value_t = false)]
     pub allocated_only: bool,
+
+    /// Overwrite the output file if it already exists
+    #[arg(long, default_value_t = false)]
+    pub force: bool,
 }
 
 #[derive(clap::Args)]
@@ -181,6 +197,10 @@ pub struct UsnArgs {
     /// Disable rewind path reconstruction (MFT resolution still applies if -m given)
     #[arg(long, default_value_t = false)]
     pub raw: bool,
+
+    /// Overwrite output file(s) if they already exist
+    #[arg(long, default_value_t = false)]
+    pub force: bool,
 }
 
 /// Generate a timestamped default output filename.

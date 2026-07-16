@@ -32,6 +32,7 @@ pub fn scan_resident_data<F, P>(
     mft_path: &Path,
     mut on_entry: F,
     mut on_progress: P,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<ScanResult>
 where
     F: FnMut(ResidentEntry),
@@ -73,6 +74,9 @@ where
 
     for entry_idx in 0..total_entries {
         if entry_idx % 10000 == 0 {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
             on_progress(entry_idx as u64, total_entries as u64);
         }
 

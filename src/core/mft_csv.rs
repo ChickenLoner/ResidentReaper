@@ -5,8 +5,9 @@ use super::ntfs;
 use super::types::format_timestamp_filetime;
 
 /// Format bool as C#-style "True"/"False" for MFTECmd compatibility.
-fn bool_str(v: bool) -> String {
-    if v { "True".to_string() } else { "False".to_string() }
+/// Returns a static string so no per-cell allocation happens (7 bool cells x millions of rows).
+fn bool_str(v: bool) -> &'static str {
+    if v { "True" } else { "False" }
 }
 
 /// CSV row matching MFTECmd output format exactly.
@@ -18,7 +19,7 @@ pub struct MftCsvRow {
     #[serde(rename = "SequenceNumber")]
     pub sequence_number: u16,
     #[serde(rename = "InUse")]
-    pub in_use: String,
+    pub in_use: &'static str,
     #[serde(rename = "ParentEntryNumber")]
     pub parent_entry_number: u64,
     #[serde(rename = "ParentSequenceNumber")]
@@ -36,17 +37,17 @@ pub struct MftCsvRow {
     #[serde(rename = "ReparseTarget")]
     pub reparse_target: String,
     #[serde(rename = "IsDirectory")]
-    pub is_directory: String,
+    pub is_directory: &'static str,
     #[serde(rename = "HasAds")]
-    pub has_ads: String,
+    pub has_ads: &'static str,
     #[serde(rename = "IsAds")]
-    pub is_ads: String,
+    pub is_ads: &'static str,
     #[serde(rename = "SI<FN")]
-    pub timestomped: String,
+    pub timestomped: &'static str,
     #[serde(rename = "uSecZeros")]
-    pub usec_zeros: String,
+    pub usec_zeros: &'static str,
     #[serde(rename = "Copied")]
-    pub copied: String,
+    pub copied: &'static str,
     #[serde(rename = "SiFlags")]
     pub si_flags: String,
     #[serde(rename = "NameType")]

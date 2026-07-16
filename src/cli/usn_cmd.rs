@@ -159,9 +159,17 @@ pub fn run(args: UsnArgs) -> Result<()> {
             .unwrap()
             .progress_chars("=>-"),
     );
-    let records = usn_parser::collect_records(&args.file)?;
+    let (records, stats) = usn_parser::collect_records_with_progress(&args.file, |done, _total| {
+        pb_collect.set_position(done as u64);
+    })?;
     pb_collect.finish_and_clear();
     eprintln!("Collected {} records", records.len());
+    if stats.skipped > 0 {
+        eprintln!(
+            "Warning: skipped {} malformed/corrupt USN record(s)",
+            stats.skipped
+        );
+    }
 
     let has_paths = !parent_paths.is_empty();
     let n = records.len();
@@ -269,8 +277,10 @@ pub fn run(args: UsnArgs) -> Result<()> {
             .progress_chars("=>-"),
     );
 
-    for (i, record) in records.into_iter().enumerate() {
-        let row = UsnCsvRow::from_record(record, resolved_paths[i].clone(), source_file.clone());
+    // Consume records and their resolved paths in lockstep so each parent path
+    // String is moved into the row rather than cloned (n allocations saved).
+    for (i, (record, parent_path)) in records.into_iter().zip(resolved_paths).enumerate() {
+        let row = UsnCsvRow::from_record(record, parent_path, source_file.clone());
         csv_writer.serialize(&row).map_err(|e| {
             crate::core::types::ReaperError::Csv(e.to_string())
         })?;

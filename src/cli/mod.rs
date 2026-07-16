@@ -81,6 +81,24 @@ USN PATH RESOLUTION:
 pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,
+
+    /// Increase logging verbosity: -v = info, -vv = debug, -vvv = trace
+    #[arg(short, long, global = true, action = clap::ArgAction::Count)]
+    pub verbose: u8,
+}
+
+/// Initialize the logger from the `-v` count. `RUST_LOG` still overrides if set.
+pub fn init_logging(verbose: u8) {
+    let level = match verbose {
+        0 => log::LevelFilter::Warn,
+        1 => log::LevelFilter::Info,
+        2 => log::LevelFilter::Debug,
+        _ => log::LevelFilter::Trace,
+    };
+    env_logger::Builder::new()
+        .filter_level(level)
+        .parse_default_env() // let RUST_LOG override the -v default
+        .init();
 }
 
 #[derive(Subcommand)]
@@ -144,10 +162,6 @@ pub struct MftArgs {
     /// Only output allocated (in-use) entries
     #[arg(long, default_value_t = false)]
     pub allocated_only: bool,
-
-    /// Increase logging verbosity
-    #[arg(short, long, action = clap::ArgAction::Count)]
-    pub verbose: u8,
 }
 
 #[derive(clap::Args)]
@@ -167,10 +181,6 @@ pub struct UsnArgs {
     /// Disable rewind path reconstruction (MFT resolution still applies if -m given)
     #[arg(long, default_value_t = false)]
     pub raw: bool,
-
-    /// Increase logging verbosity
-    #[arg(short, long, action = clap::ArgAction::Count)]
-    pub verbose: u8,
 }
 
 /// Generate a timestamped default output filename.

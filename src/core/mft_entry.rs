@@ -161,8 +161,9 @@ fn apply_fixup(header: &EntryHeader, buffer: &mut [u8]) {
         return;
     }
 
-    // Copy fixup bytes to avoid borrow issues
-    let mut fixup_bytes = [0u8; 34]; // max 17 fixups * 2 bytes (covers up to 8KB entries)
+    // Copy fixup bytes to avoid borrow issues.
+    // Max entry size is 16 KB = 32 sectors -> 33 fixups (1 USN + 32 sector fixups) = 66 bytes.
+    let mut fixup_bytes = [0u8; 66];
     let copy_len = (num_fixups * 2).min(fixup_bytes.len());
     fixup_bytes[..copy_len].copy_from_slice(&buffer[fixup_start..fixup_start + copy_len]);
 
@@ -264,6 +265,16 @@ impl<'a> Iterator for AttributeIterator<'a> {
                 String::new()
             };
 
+            // A resident attribute header occupies 24 bytes (fields read at offset+16..24).
+            // Reject undersized or tail-truncated resident records so the reads below
+            // cannot index past `data` and panic on a crafted/corrupt MFT.
+            if form_code == 0
+                && ((record_length as usize) < 24 || self.offset + 24 > self.data.len())
+            {
+                self.exhausted = true;
+                return None;
+            }
+
             let (is_resident, data_size, data_offset_val, file_size, allocated_size, resident_data) =
                 if form_code == 0 {
                     // Resident: offset 16..24
@@ -337,5 +348,83 @@ impl<'a> Iterator for AttributeIterator<'a> {
             self.offset += record_length as usize;
             return Some(attr);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a minimal 1024-byte MFT entry with a valid "FILE" header and no fixups
+    /// (fixup_count = 0 makes `apply_fixup` a no-op). `attrs` is copied at `first_attr_offset`.
+    fn make_entry(first_attr_offset: u16, attrs: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; 1024];
+        buf[0..4].copy_from_slice(&ntfs::SIGNATURE_FILE);
+        buf[4..6].copy_from_slice(&48u16.to_le_bytes()); // fixup_offset
+        buf[6..8].copy_from_slice(&0u16.to_le_bytes()); // fixup_count (0 => no fixups)
+        buf[16..18].copy_from_slice(&1u16.to_le_bytes()); // sequence
+        buf[20..22].copy_from_slice(&first_attr_offset.to_le_bytes());
+        buf[22..24].copy_from_slice(&ntfs::ENTRY_FLAG_IN_USE.to_le_bytes());
+        buf[24..28].copy_from_slice(&1024u32.to_le_bytes()); // used_size
+        buf[28..32].copy_from_slice(&1024u32.to_le_bytes()); // allocated_size
+        let start = first_attr_offset as usize;
+        buf[start..start + attrs.len()].copy_from_slice(attrs);
+        buf
+    }
+
+    /// A resident attribute record of exactly `record_length` bytes.
+    fn resident_attr(type_code: u32, record_length: u32) -> Vec<u8> {
+        let mut a = vec![0u8; record_length as usize];
+        a[0..4].copy_from_slice(&type_code.to_le_bytes());
+        a[4..8].copy_from_slice(&record_length.to_le_bytes());
+        a[8] = 0; // form_code = resident
+        a
+    }
+
+    const ATTR_DATA: u32 = 0x80;
+
+    #[test]
+    fn from_slice_rejects_tiny_buffer() {
+        assert!(MftEntry::from_slice(&[0u8; 40], 0).is_err());
+    }
+
+    #[test]
+    fn from_slice_rejects_bad_signature() {
+        let mut buf = vec![0u8; 1024];
+        buf[0..4].copy_from_slice(b"JUNK");
+        assert!(MftEntry::from_slice(&buf, 0).is_err());
+    }
+
+    #[test]
+    fn valid_resident_attribute_parses() {
+        let mut attrs = resident_attr(ATTR_DATA, 24);
+        attrs.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // end marker
+        let buf = make_entry(56, &attrs);
+        let entry = MftEntry::from_slice(&buf, 0).expect("valid entry");
+        let attrs: Vec<_> = entry.iter_attributes().collect();
+        assert_eq!(attrs.len(), 1);
+        assert!(attrs[0].is_resident);
+        assert_eq!(attrs[0].attr_type, AttributeType::Data);
+    }
+
+    #[test]
+    fn resident_attr_running_off_tail_does_not_panic() {
+        // Regression: attribute at offset 1008 where offset+16 <= len but offset+24 > len.
+        // record_length=16 passes the offset+record_length<=len gate; the old code then
+        // read offset+16..22 past the 1024-byte buffer and panicked. Must now stop cleanly.
+        let attrs = resident_attr(ATTR_DATA, 16);
+        let buf = make_entry(1008, &attrs); // 1008 + 16 == 1024, exactly at the tail
+        let entry = MftEntry::from_slice(&buf, 0).expect("header still valid");
+        assert_eq!(entry.iter_attributes().count(), 0);
+    }
+
+    #[test]
+    fn undersized_resident_record_length_is_skipped() {
+        // record_length < 24 with room in the buffer must be rejected, not misparsed
+        // by reading fields belonging to the following record.
+        let attrs = resident_attr(ATTR_DATA, 16);
+        let buf = make_entry(56, &attrs);
+        let entry = MftEntry::from_slice(&buf, 0).expect("header valid");
+        assert_eq!(entry.iter_attributes().count(), 0);
     }
 }

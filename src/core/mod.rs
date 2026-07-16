@@ -1,4 +1,5 @@
 pub mod types;
+pub mod bytes;
 pub mod ntfs;
 pub mod mft_entry;
 pub mod attributes;

@@ -158,23 +158,9 @@ impl FileNamespace {
     }
 }
 
-/// Decode UTF-16LE bytes to a String without intermediate Vec allocation.
-pub fn decode_utf16le(data: &[u8]) -> String {
-    let char_count = data.len() / 2;
-    if char_count <= 128 {
-        let mut buf = [0u16; 128];
-        for (i, chunk) in data.chunks_exact(2).enumerate() {
-            buf[i] = u16::from_le_bytes([chunk[0], chunk[1]]);
-        }
-        String::from_utf16_lossy(&buf[..char_count])
-    } else {
-        let u16s: Vec<u16> = data
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        String::from_utf16_lossy(&u16s)
-    }
-}
+/// Decode UTF-16LE bytes to a String. Canonical implementation lives in [`super::bytes`];
+/// re-exported here so existing `ntfs::decode_utf16le` callers keep working.
+pub use super::bytes::decode_utf16le;
 
 /// Format a GUID from 16 raw bytes into standard string form.
 pub fn format_guid(data: &[u8]) -> String {

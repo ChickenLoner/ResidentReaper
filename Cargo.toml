@@ -5,6 +5,14 @@ edition = "2021"
 description = "NTFS forensic tool - MFT/USN parser and resident data hunter"
 license = "MIT"
 
+[lib]
+name = "resident_reaper"
+path = "src/lib.rs"
+
+[[bin]]
+name = "resident-reaper"
+path = "src/main.rs"
+
 [features]
 default = ["cli"]
 cli = ["dep:clap", "dep:csv", "dep:indicatif"]
@@ -41,3 +49,4 @@ winres = "0.1"
 opt-level = 3
 lto = true
 strip = true
+codegen-units = 1

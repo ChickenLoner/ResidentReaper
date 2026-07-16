@@ -59,8 +59,9 @@ pub fn format_datetime_opt(dt: &Option<DateTime<Utc>>) -> String {
     }
 }
 
-/// Windows FILETIME epoch offset: 100ns ticks between 1601-01-01 and 1970-01-01.
-const FILETIME_EPOCH_DIFF: u64 = 116_444_736_000_000_000;
+/// Windows FILETIME epoch offset (100ns ticks between 1601-01-01 and 1970-01-01).
+/// Single source of truth is [`super::ntfs::EPOCH_DIFF`].
+use super::ntfs::EPOCH_DIFF as FILETIME_EPOCH_DIFF;
 
 /// Format a Windows FILETIME timestamp (100ns ticks since 1601-01-01) to MFTECmd-compatible string.
 /// Optimized: avoids chrono format() pattern parsing.

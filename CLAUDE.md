@@ -27,9 +27,15 @@ Linux GUI build needs system packages: `libgtk-3-dev libxcb-render0-dev libxcb-s
 
 **USN path resolution** uses `Vec<Option<PathInfo>>` indexed by entry number with sequence validation — not a HashMap. Sequence mismatch = empty path (correct behavior, not a bug).
 
-**MFT entry size** is detected from the first entry's `allocated_size` field, not hardcoded to 1024.
+**MFT entry size** is detected from the first entry's `allocated_size` field, not hardcoded to 1024. It is validated as a power of two in `256..=16384` — a bogus small size would inflate `total_entries` and OOM the capacity reservations, so don't relax this check.
 
 **Forensic flags** computed in `mft_parser.rs`, not `mft_csv.rs`. Don't move the logic.
+
+**Library crate.** `src/lib.rs` exposes `core`/`cli`/`gui`; `main.rs` is a thin shim. External code can `use resident_reaper::core::...`. Keep `core` free of CLI/output concerns.
+
+**Shared byte helpers** (`read_*_le`, `decode_utf16le`) live in `core/bytes.rs` — one copy. Don't re-inline `u16::from_le_bytes([...])` or paste another UTF-16 decoder; use these.
+
+**Output format** (CSV / newline-delimited JSON) is chosen by `cli::output::RowWriter`, which any `serde::Serialize` row flows through. Add new output formats there — not in the parse callbacks, which must stay format-agnostic.
 
 **USN Rewind is default — true reverse-chronological.** Algorithm: collect all records → walk newest→oldest, maintaining rewind map of `(entry, seq) → (name, parent_entry, parent_seq)`. On `RenameOldName`: overwrite map entry (exposes pre-rename name for earlier records). All others: `or_insert` (first-seen going backwards = most recent state). Resolve parent path BEFORE updating map for each record — so map reflects state at the moment of each event. `resolve_full_path` checks rewind map first (historical), MFT second (fallback for entries never in journal). `--raw` disables rewind; MFT-only resolution applies if `-m` given.
 

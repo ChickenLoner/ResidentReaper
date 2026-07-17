@@ -2,7 +2,7 @@
 
 ## Overview
 
-**ResidentReaper** is a Rust-based NTFS forensic tool for parsing MFT and USN Journal artifacts. Outputs MFTECmd-compatible CSV. Has both CLI and egui-based GUI.
+**ResidentReaper** is a Rust-based NTFS forensic tool for parsing MFT and USN Journal artifacts. Outputs MFTECmd-compatible CSV (or newline-delimited JSON via `--format json`). Has both CLI and egui-based GUI. The core parsing modules are also usable as a library crate, `resident_reaper` (`src/lib.rs`).
 
 - **Version:** 1.2.0 | **License:** MIT | **Author:** Warawut Manosong
 - **Build:** `--features cli` (default) or `--features cli,gui`
@@ -17,21 +17,25 @@ ResidentReaper/
 ├── build.rs                  # icon.png → icon.ico, Windows PE metadata via winres
 ├── icon.png
 └── src/
-    ├── main.rs               # Entry point, feature dispatch
+    ├── lib.rs                # Library crate root: pub core / cli / gui
+    ├── main.rs               # Thin binary shim over the library
     ├── core/                 # Low-level NTFS parsing
     │   ├── types.rs          # ReaperError, timestamp formatters, attribute decoders
+    │   ├── bytes.rs          # Shared LE byte readers + UTF-16LE decode
     │   ├── ntfs.rs           # NTFS constants, AttributeType enum, FILETIME conversion
     │   ├── mft_entry.rs      # MFT entry header parsing, fixup, attribute iteration
     │   ├── attributes.rs     # Parsed attribute structs (SI, FN, ObjectId, Data, ...)
     │   ├── mft_parser.rs     # Two-pass MFT parser → MftEntryInfo callback
     │   ├── mft_csv.rs        # MftEntryInfo → 34-column MFTECmd-compatible CSV row
-    │   ├── usn_parser.rs     # USN Journal V2/V3 parser → UsnRecord callback
+    │   ├── usn_parser.rs     # USN Journal V2/V3 parser → UsnRecord callback + ParseStats
     │   ├── usn_csv.rs        # UsnRecord → 13-column CSV row
     │   └── resident.rs       # Resident DATA scanner → ResidentEntry (GUI use)
     ├── cli/
-    │   ├── mod.rs            # Clap arg structs, subcommand dispatch, output naming
-    │   ├── mft_cmd.rs        # `mft` subcommand: parse → CSV + progress bar
-    │   └── usn_cmd.rs        # `usn` subcommand: parse $J + optional $MFT → CSV
+    │   ├── mod.rs            # Clap arg structs, subcommand dispatch, output naming, logging
+    │   ├── color.rs          # Colored stderr (error/warn/success), honors NO_COLOR + tty
+    │   ├── output.rs         # OutputFormat + RowWriter sink (CSV or newline-delimited JSON)
+    │   ├── mft_cmd.rs        # `mft` subcommand: parse → CSV/JSON + progress bar
+    │   └── usn_cmd.rs        # `usn` subcommand: parse $J + optional $MFT → CSV/JSON
     └── gui/
         ├── mod.rs            # eframe window setup, icon loading
         ├── app.rs            # ResidentHunterApp: state, bg thread, egui update loop
@@ -50,11 +54,16 @@ ResidentReaper/
 - `format_timestamp_filetime()` — FILETIME u64 → MFTECmd string
 - `extract_extension()`, `decode_file_attributes()`
 
+### `core/bytes.rs`
+- Shared, bounds-check-free little-endian readers: `read_u16_le`, `read_u32_le`, `read_u64_le`, `read_i64_le` (callers guard the offset)
+- `decode_utf16le()` — UTF-16LE → String with a 128-char stack buffer for the common case
+- Single source of these helpers; `ntfs::decode_utf16le` re-exports from here
+
 ### `core/ntfs.rs`
 - Constants: `EPOCH_DIFF`, `SIGNATURE_FILE`, entry flags
 - `AttributeType` enum: `0x10` SI, `0x20` AttrList, `0x30` FN, `0x40` ObjectId, `0x80` Data, `0xC0` Reparse, `0x100` LoggedUtilStream
 - `FileNamespace` enum: Posix, Win32, Dos, Win32AndDos
-- `filetime_to_datetime()`, `decode_utf16le()`, `format_guid()`, `decode_si_flags()`
+- `filetime_to_datetime()`, `format_guid()`, `decode_si_flags()`, `decode_utf16le()` (re-exported from `bytes`)
 
 ### `core/mft_entry.rs`
 - `EntryHeader` — 56-byte header (signature, flags, offsets, LSN, seq)
@@ -92,7 +101,8 @@ Two-pass parser. Emits `MftEntryInfo` via callback.
 - Parses USN V2 (60+ byte) and V3 (76+ byte) records from sparse $J file
 - `skip_zeros()` — skips 4KB blocks, then 8-byte chunks to handle sparse regions
 - `decode_reason()` / `decode_source_info()` — flags → pipe-separated string
-- `collect_records()` — collects all records into `Vec<UsnRecord>` for rewind processing
+- `parse_usn_journal()` — streams records via callback + progress; returns `ParseStats { parsed, skipped }` (malformed records are counted, not dropped silently)
+- `collect_records()` / `collect_records_with_progress()` — collect all records into `Vec<UsnRecord>` for rewind processing
 - `UsnPathEntry` — name + parent ref for one `(entry, seq)` allocation in the rewind map
 
 ### `core/usn_csv.rs`
@@ -102,19 +112,28 @@ Two-pass parser. Emits `MftEntryInfo` via callback.
 Same two-pass logic as `mft_parser` but collects `ResidentEntry` (includes raw bytes) for GUI display and export. Emits entries via callback with progress %.
 
 ### `cli/mod.rs`
-Clap-derived `Cli` → `Commands`:
-- `Commands::Mft(MftArgs)` — file, output, allocated_only, verbose
-- `Commands::Usn(UsnArgs)` — file, output, mft (optional), raw, verbose
+Clap-derived `Cli` (global `-v/--verbose`) → `Commands`:
+- `Commands::Mft(MftArgs)` — file, output, allocated_only, format, force
+- `Commands::Usn(UsnArgs)` — file, output, mft (optional), raw, format, force
 - `Commands::Hunt(HuntArgs)` — file (optional pre-load)
 
 `UsnArgs::raw` — disables rewind; MFT resolution still applies if `-m` given.
 
-`default_output_name()` — generates `<yyyyMMddHHmmss>_<LABEL>_Output.csv`.
+- `init_logging(verbose)` — maps `-v` count to a `LevelFilter`; `RUST_LOG` overrides.
+- `ensure_writable(path, force)` — refuses to overwrite an existing output unless `--force`.
+- `default_output_name(label, ext)` — generates `<yyyyMMddHHmmss>_<LABEL>_Output.<ext>` (`csv` or `jsonl`).
+
+### `cli/color.rs`
+`error()` / `warn()` / `success()` — colored stderr (red/yellow/green) applied only when stderr is a terminal and `NO_COLOR` is unset.
+
+### `cli/output.rs`
+- `OutputFormat` (`Csv` | `Json`, clap `ValueEnum`) with `extension()`
+- `RowWriter<W>` — a sink that serializes any `serde::Serialize` row to CSV (via `csv::Writer`) or newline-delimited JSON. Both `mft` and `usn` push their existing row structs through it.
 
 ### `cli/mft_cmd.rs`
 1. `get_entry_count()` for indicatif progress bar
-2. Create CSV writer (256KB BufWriter)
-3. `parse_mft_entries()` callback → `MftCsvRow` → serialize
+2. Create `RowWriter` (CSV or JSON) over a 256KB BufWriter
+3. `parse_mft_entries()` callback → `MftCsvRow` → `RowWriter::serialize`
 4. Flush, report
 
 ### `cli/usn_cmd.rs`
@@ -132,9 +151,10 @@ Clap-derived `Cli` → `Commands`:
 - `ParseState`: Idle → Parsing(%) → Done(counts) | Error
 - Background thread sends `ParseMessage` (Progress, Entry, Done, Error) via channel
 - `process_messages()` drains channel each frame
-- `refilter()` / `resort()` called when filters or sort column changes
+- `refilter()` / `resort()` called when filters or sort column changes; also refiltered in batches during a scan so results render live instead of only on completion
+- Scan is cancellable via a shared `AtomicBool` (Stop button) passed to `scan_resident_data`
 
-UI panels: top bar (open file, status, progress) → filter row → central table → hex viewer (single selection) → bottom export bar.
+UI panels: top bar (open file, status, progress, Stop) → filter row → central table (or contextual empty-state when there are no rows) → hex viewer (single selection) → bottom export bar.
 
 ---
 
@@ -152,8 +172,8 @@ residentreaper mft -f $MFT
             → Pass 1: build path_map
             → Pass 2: emit MftEntryInfo via callback
         → mft_csv::MftCsvRow::from()
-        → csv::Writer::serialize()
-    → <timestamp>_MFT_Output.csv (34 cols)
+        → cli/output.rs::RowWriter::serialize()  [CSV or JSON]
+    → <timestamp>_MFT_Output.csv|jsonl (34 cols)
 ```
 
 ### USN → CSV (with rewind path resolution)
@@ -171,9 +191,9 @@ residentreaper usn -f $J [-m $MFT] [--raw]
                     RenameOldName → overwrite (expose pre-rename name)
                     others        → or_insert (most recent state wins)
         → [if --raw] MFT-only lookup per record
-        → emit Vec<UsnCsvRow> in original chronological order
-        → csv::Writer::serialize()
-    → <timestamp>_J_Output.csv (13 cols)
+        → emit UsnCsvRow rows in original chronological order
+        → cli/output.rs::RowWriter::serialize()  [CSV or JSON]
+    → <timestamp>_J_Output.csv|jsonl (13 cols)
 ```
 
 ### Resident Data Hunt (GUI)
@@ -227,13 +247,14 @@ FileAttributes, OffsetToData, SourceFile
 | Crate | Feature | Purpose |
 |-------|---------|---------|
 | `memmap2` 0.9 | core | Memory-mapped I/O for large files |
-| `byteorder` 1 | core | Little-endian byte reads |
+| `byteorder` 1 | core | Little-endian byte reads (also see `core/bytes.rs` helpers) |
 | `chrono` 0.4 | core | DateTime, FILETIME conversion |
 | `serde` 1 | core | Derive Serialize/Deserialize |
 | `thiserror` 2 | core | Error enum derivation |
 | `log` + `env_logger` | core | Logging facade + env config |
 | `clap` 4 | cli | Arg parsing with derive |
 | `csv` 1 | cli | CSV serialization (256KB buffer) |
+| `serde_json` 1 | cli | Newline-delimited JSON output (`--format json`) |
 | `indicatif` 0.17 | cli | Progress bars |
 | `eframe` + `egui_extras` 0.31 | gui | Native window + table widget |
 | `rfd` 0.15 | gui | Native file/folder dialogs |
@@ -275,8 +296,8 @@ FileAttributes, OffsetToData, SourceFile
 ```toml
 [features]
 default = ["cli"]
-cli  = ["dep:clap", "dep:csv", "dep:indicatif"]
+cli  = ["dep:clap", "dep:csv", "dep:indicatif", "dep:serde_json"]
 gui  = ["dep:eframe", "dep:egui_extras", "dep:image", "dep:rfd"]
 ```
 
-Release profile: `opt-level=3`, LTO enabled, symbols stripped.
+Release profile: `opt-level=3`, LTO enabled, `codegen-units=1`, symbols stripped.

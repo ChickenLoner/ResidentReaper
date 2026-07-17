@@ -32,6 +32,7 @@ pub fn scan_resident_data<F, P>(
     mft_path: &Path,
     mut on_entry: F,
     mut on_progress: P,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<ScanResult>
 where
     F: FnMut(ResidentEntry),
@@ -73,6 +74,9 @@ where
 
     for entry_idx in 0..total_entries {
         if entry_idx % 10000 == 0 {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
             on_progress(entry_idx as u64, total_entries as u64);
         }
 
@@ -175,7 +179,10 @@ fn detect_entry_size(data: &[u8]) -> Result<usize> {
         return Err(ReaperError::MftParse("MFT file too small".into()));
     }
     let entry_size = u32::from_le_bytes([data[28], data[29], data[30], data[31]]) as usize;
-    if entry_size == 0 || entry_size > 16384 {
+    // NTFS FILE records are always a power of two (typically 1024, occasionally 4096).
+    // Reject anything else: a bogus small size (e.g. 1) would inflate total_entries to
+    // data.len() and OOM the capacity reservations derived from it.
+    if entry_size < 256 || entry_size > 16384 || !entry_size.is_power_of_two() {
         return Err(ReaperError::MftParse(format!(
             "Invalid entry size: {}",
             entry_size

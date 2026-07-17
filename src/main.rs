@@ -1,20 +1,15 @@
-mod core;
-
-#[cfg(feature = "cli")]
-mod cli;
-
-#[cfg(feature = "gui")]
-mod gui;
+//! Thin binary shim over the `resident_reaper` library.
 
 fn main() {
-    env_logger::init();
-
     #[cfg(feature = "cli")]
     {
         use clap::Parser;
+        use resident_reaper::cli;
+
         let args = cli::Cli::parse();
+        cli::init_logging(args.verbose);
         if let Err(e) = cli::run(args) {
-            eprintln!("Error: {e}");
+            cli::color::error(&e.to_string());
             std::process::exit(1);
         }
     }

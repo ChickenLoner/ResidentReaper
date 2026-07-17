@@ -36,12 +36,6 @@ pub fn export_entries_to_directory(
     Ok(exported)
 }
 
-/// Export a single entry with a save-as dialog path.
-pub fn export_single_entry(entry: &ResidentEntry, output_path: &Path) -> Result<(), String> {
-    std::fs::write(output_path, &entry.data)
-        .map_err(|e| format!("Failed to write file: {}", e))
-}
-
 /// Convert resident data bytes to a hex string for clipboard.
 pub fn bytes_to_hex(data: &[u8]) -> String {
     data.iter()

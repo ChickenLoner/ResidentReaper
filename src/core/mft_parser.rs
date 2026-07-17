@@ -523,7 +523,7 @@ pub fn get_entry_count(mft_path: &Path) -> Result<u64> {
 
     // allocated_size at offset 28 (4 bytes LE)
     let entry_size = u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]);
-    if entry_size == 0 {
+    if entry_size < 256 || entry_size > 16384 || !entry_size.is_power_of_two() {
         return Ok(0);
     }
 
@@ -536,7 +536,10 @@ fn detect_entry_size(data: &[u8]) -> Result<usize> {
         return Err(ReaperError::MftParse("MFT file too small".into()));
     }
     let entry_size = u32::from_le_bytes([data[28], data[29], data[30], data[31]]) as usize;
-    if entry_size == 0 || entry_size > 16384 {
+    // NTFS FILE records are always a power of two (typically 1024, occasionally 4096).
+    // Reject anything else: a bogus small size (e.g. 1) would inflate total_entries to
+    // data.len() and OOM the capacity reservations derived from it.
+    if entry_size < 256 || entry_size > 16384 || !entry_size.is_power_of_two() {
         return Err(ReaperError::MftParse(format!(
             "Invalid entry size: {}",
             entry_size
@@ -709,4 +712,41 @@ fn resolve_path_with_depth(
 
     resolved.insert(entry_id, full_path.clone());
     full_path
+}
+
+#[cfg(test)]
+mod tests {
+    use super::detect_entry_size;
+
+    fn header_with_entry_size(size: u32) -> Vec<u8> {
+        let mut buf = vec![0u8; 64];
+        buf[28..32].copy_from_slice(&size.to_le_bytes()); // allocated_size field
+        buf
+    }
+
+    #[test]
+    fn detect_entry_size_accepts_standard_sizes() {
+        for size in [1024u32, 4096] {
+            let buf = header_with_entry_size(size);
+            assert_eq!(detect_entry_size(&buf).unwrap(), size as usize);
+        }
+    }
+
+    #[test]
+    fn detect_entry_size_rejects_bogus_sizes() {
+        // 0/1 would inflate total_entries and OOM; 100 below floor; 1000/3000 not power-of-two.
+        for size in [0u32, 1, 100, 1000, 3000, 65535] {
+            let buf = header_with_entry_size(size);
+            assert!(
+                detect_entry_size(&buf).is_err(),
+                "entry size {} should be rejected",
+                size
+            );
+        }
+    }
+
+    #[test]
+    fn detect_entry_size_rejects_truncated_header() {
+        assert!(detect_entry_size(&[0u8; 40]).is_err());
+    }
 }

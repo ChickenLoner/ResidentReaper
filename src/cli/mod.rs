@@ -1,17 +1,28 @@
+pub mod color;
 pub mod mft_cmd;
+pub mod output;
 pub mod usn_cmd;
 
 use std::path::PathBuf;
 
 use chrono::Local;
+use clap::builder::styling::{AnsiColor, Styles};
 use clap::{Parser, Subcommand};
 
 use crate::core::types::Result;
+
+/// Colored help styling (honored by clap when the terminal supports color).
+const HELP_STYLES: Styles = Styles::styled()
+    .header(AnsiColor::Green.on_default().bold())
+    .usage(AnsiColor::Green.on_default().bold())
+    .literal(AnsiColor::Cyan.on_default().bold())
+    .placeholder(AnsiColor::Cyan.on_default());
 
 #[derive(Parser)]
 #[command(
     name = "ResidentReaper",
     version,
+    styles = HELP_STYLES,
     about = "NTFS forensic tool - MFT/USN parser and resident data hunter",
     long_about = "\
 ResidentReaper - A fast NTFS forensic tool written in Rust
@@ -49,6 +60,11 @@ EXAMPLES:
   Launch Resident Hunter GUI with pre-loaded MFT:
     ResidentReaper hunt -f \\$MFT",
     after_help = "\
+GENERAL (all modes):
+  -v, --verbose   Increase logging; repeat up to -vvv. RUST_LOG overrides.
+  --force         Overwrite an existing output file instead of refusing.
+  NO_COLOR env    Set to any value to disable colored output.
+
 OUTPUT DETAILS:
   MFT CSV (34 columns):
     EntryNumber, SequenceNumber, InUse, ParentEntryNumber,
@@ -81,6 +97,36 @@ USN PATH RESOLUTION:
 pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,
+
+    /// Increase logging verbosity: -v = info, -vv = debug, -vvv = trace
+    #[arg(short, long, global = true, action = clap::ArgAction::Count)]
+    pub verbose: u8,
+}
+
+/// Refuse to overwrite an existing output file unless `force` is set.
+/// Protects prior forensic output from being silently clobbered.
+pub fn ensure_writable(path: &std::path::Path, force: bool) -> Result<()> {
+    if !force && path.exists() {
+        return Err(crate::core::types::ReaperError::Other(format!(
+            "output file already exists: {} (use --force to overwrite)",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Initialize the logger from the `-v` count. `RUST_LOG` still overrides if set.
+pub fn init_logging(verbose: u8) {
+    let level = match verbose {
+        0 => log::LevelFilter::Warn,
+        1 => log::LevelFilter::Info,
+        2 => log::LevelFilter::Debug,
+        _ => log::LevelFilter::Trace,
+    };
+    env_logger::Builder::new()
+        .filter_level(level)
+        .parse_default_env() // let RUST_LOG override the -v default
+        .init();
 }
 
 #[derive(Subcommand)]
@@ -145,9 +191,13 @@ pub struct MftArgs {
     #[arg(long, default_value_t = false)]
     pub allocated_only: bool,
 
-    /// Increase logging verbosity
-    #[arg(short, long, action = clap::ArgAction::Count)]
-    pub verbose: u8,
+    /// Output format: csv (MFTECmd-compatible) or json (newline-delimited)
+    #[arg(long, value_enum, default_value = "csv")]
+    pub format: output::OutputFormat,
+
+    /// Overwrite the output file if it already exists
+    #[arg(long, default_value_t = false)]
+    pub force: bool,
 }
 
 #[derive(clap::Args)]
@@ -168,16 +218,20 @@ pub struct UsnArgs {
     #[arg(long, default_value_t = false)]
     pub raw: bool,
 
-    /// Increase logging verbosity
-    #[arg(short, long, action = clap::ArgAction::Count)]
-    pub verbose: u8,
+    /// Output format: csv (MFTECmd-compatible) or json (newline-delimited)
+    #[arg(long, value_enum, default_value = "csv")]
+    pub format: output::OutputFormat,
+
+    /// Overwrite output file(s) if they already exist
+    #[arg(long, default_value_t = false)]
+    pub force: bool,
 }
 
 /// Generate a timestamped default output filename.
-/// Format: `yyyyMMddHHmmss_<label>_Output.csv`
-pub fn default_output_name(label: &str) -> PathBuf {
+/// Format: `yyyyMMddHHmmss_<label>_Output.<ext>`
+pub fn default_output_name(label: &str, ext: &str) -> PathBuf {
     let ts = Local::now().format("%Y%m%d%H%M%S");
-    PathBuf::from(format!("{}_{}_Output.csv", ts, label))
+    PathBuf::from(format!("{}_{}_Output.{}", ts, label, ext))
 }
 
 #[derive(clap::Args)]

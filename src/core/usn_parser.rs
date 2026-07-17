@@ -1,8 +1,8 @@
-use std::collections::HashMap;
 use std::path::Path;
 
 use memmap2::Mmap;
 
+use super::bytes::{decode_utf16le, read_i64_le, read_u16_le, read_u32_le, read_u64_le};
 use super::types::{Result, ReaperError};
 
 /// Entry in the rewind path map: name and parent reference for a given (entry, seq) allocation.
@@ -13,13 +13,39 @@ pub struct UsnPathEntry {
 }
 
 /// Collect all USN records into a Vec for in-memory reverse-chronological processing.
+/// Outcome of a journal parse: records emitted vs. malformed records skipped.
+/// `skipped` counts record-shaped regions that failed to parse — surfacing the
+/// silent data loss a forensic tool must never hide.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct ParseStats {
+    pub parsed: u64,
+    pub skipped: u64,
+}
+
+/// Collect all USN records into memory (needed for reverse-chronological rewind).
 pub fn collect_records(usn_path: &Path) -> Result<Vec<UsnRecord>> {
+    collect_records_with_progress(usn_path, |_, _| {}).map(|(records, _)| records)
+}
+
+/// Like [`collect_records`] but reports byte progress `(processed, total)` and
+/// returns the parse statistics (including skipped/corrupt record count).
+pub fn collect_records_with_progress<P>(
+    usn_path: &Path,
+    mut progress: P,
+) -> Result<(Vec<UsnRecord>, ParseStats)>
+where
+    P: FnMut(usize, usize),
+{
     let mut records = Vec::new();
-    parse_usn_journal(usn_path, |record| {
-        records.push(record);
-        Ok(())
-    })?;
-    Ok(records)
+    let stats = parse_usn_journal(
+        usn_path,
+        |record| {
+            records.push(record);
+            Ok(())
+        },
+        &mut progress,
+    )?;
+    Ok((records, stats))
 }
 
 /// Parsed USN_RECORD_V2 entry.
@@ -114,12 +140,18 @@ pub fn decode_source_info(source: u32) -> String {
 }
 
 /// Parse a $J (USN Journal) file and yield records via callback.
-pub fn parse_usn_journal<F>(
+///
+/// `progress` is called periodically with `(current_byte_offset, total_bytes)` so
+/// callers can drive a progress bar over the slow whole-file collect pass.
+/// Returns [`ParseStats`] with the parsed and skipped (malformed) record counts.
+pub fn parse_usn_journal<F, P>(
     usn_path: &Path,
     mut callback: F,
-) -> Result<u64>
+    mut progress: P,
+) -> Result<ParseStats>
 where
     F: FnMut(UsnRecord) -> Result<()>,
+    P: FnMut(usize, usize),
 {
     let file = std::fs::File::open(usn_path)?;
     let mmap = unsafe { Mmap::map(&file)? };
@@ -127,12 +159,19 @@ where
     let len = data.len();
 
     let mut offset: usize = 0;
-    let mut count: u64 = 0;
+    let mut stats = ParseStats::default();
+    let mut last_reported: usize = 0;
+    const PROGRESS_STEP: usize = 4 * 1024 * 1024; // report every 4 MiB
 
     // Skip leading zeros (sparse file region)
     offset = skip_zeros(data, offset);
 
     while offset + 60 <= len {
+        if offset - last_reported >= PROGRESS_STEP {
+            progress(offset, len);
+            last_reported = offset;
+        }
+
         // Read record length
         let record_len = read_u32_le(data, offset) as usize;
 
@@ -145,6 +184,7 @@ where
         // Validate record length
         if record_len < 60 || offset + record_len > len {
             // Try to advance past corrupt data
+            stats.skipped += 1;
             offset += 8;
             offset = skip_zeros(data, offset);
             continue;
@@ -157,31 +197,30 @@ where
             match parse_usn_v2(data, offset, record_len) {
                 Ok(record) => {
                     callback(record)?;
-                    count += 1;
+                    stats.parsed += 1;
                 }
-                Err(_) => {
-                    // Skip corrupt record
-                }
+                Err(_) => stats.skipped += 1,
             }
         } else if major_version == 3 {
             match parse_usn_v3(data, offset, record_len) {
                 Ok(record) => {
                     callback(record)?;
-                    count += 1;
+                    stats.parsed += 1;
                 }
-                Err(_) => {
-                    // Skip corrupt record
-                }
+                Err(_) => stats.skipped += 1,
             }
+        } else {
+            // Unknown version: a record-shaped region we cannot emit — count it.
+            stats.skipped += 1;
         }
-        // else: unknown version, skip
 
         offset += record_len;
         // Align to 8-byte boundary
         offset = (offset + 7) & !7;
     }
 
-    Ok(count)
+    progress(len, len);
+    Ok(stats)
 }
 
 /// Extract file extension with leading dot (matching C# Path.GetExtension).
@@ -195,7 +234,7 @@ fn extract_extension_dotted(filename: &str) -> String {
 }
 
 /// Parse a USN_RECORD_V2 at the given offset.
-fn parse_usn_v2(data: &[u8], offset: usize, _record_len: usize) -> Result<UsnRecord> {
+fn parse_usn_v2(data: &[u8], offset: usize, record_len: usize) -> Result<UsnRecord> {
     // V2 layout:
     // 0:  RecordLength (4)
     // 4:  MajorVersion (2)
@@ -229,11 +268,12 @@ fn parse_usn_v2(data: &[u8], offset: usize, _record_len: usize) -> Result<UsnRec
     let parent_entry_number = parent_ref & 0x0000_FFFF_FFFF_FFFF;
     let parent_sequence_number = (parent_ref >> 48) as u16;
 
-    // Read filename (UTF-16LE)
+    // Read filename (UTF-16LE). Bound by record_len so a short record can't read
+    // filename bytes belonging to the following record.
     let name_start = offset + file_name_offset;
     let name_end = name_start + file_name_length;
-    if name_end > data.len() {
-        return Err(ReaperError::UsnParse("Filename extends beyond data".into()));
+    if name_end > data.len() || name_end > offset + record_len {
+        return Err(ReaperError::UsnParse("Filename extends beyond record".into()));
     }
     let name = decode_utf16le(&data[name_start..name_end]);
     let extension = extract_extension_dotted(&name);
@@ -257,7 +297,7 @@ fn parse_usn_v2(data: &[u8], offset: usize, _record_len: usize) -> Result<UsnRec
 
 /// Parse a USN_RECORD_V3 at the given offset.
 /// V3 uses 128-bit file references instead of 64-bit.
-fn parse_usn_v3(data: &[u8], offset: usize, _record_len: usize) -> Result<UsnRecord> {
+fn parse_usn_v3(data: &[u8], offset: usize, record_len: usize) -> Result<UsnRecord> {
     // V3 layout:
     // 0:  RecordLength (4)
     // 4:  MajorVersion (2)
@@ -274,7 +314,10 @@ fn parse_usn_v3(data: &[u8], offset: usize, _record_len: usize) -> Result<UsnRec
     // 74: FileNameOffset (2)
     // 76: FileName (variable, UTF-16LE)
 
-    if offset + 76 > data.len() {
+    // A V3 header is 76 bytes. The main-loop gate only enforces >= 60, so reject
+    // a V3 record whose own record_len can't cover the header here — otherwise the
+    // reads below would pull fields from the next record.
+    if record_len < 76 || offset + 76 > data.len() {
         return Err(ReaperError::UsnParse("V3 record too short".into()));
     }
 
@@ -297,8 +340,8 @@ fn parse_usn_v3(data: &[u8], offset: usize, _record_len: usize) -> Result<UsnRec
 
     let name_start = offset + file_name_offset;
     let name_end = name_start + file_name_length;
-    if name_end > data.len() {
-        return Err(ReaperError::UsnParse("V3 filename extends beyond data".into()));
+    if name_end > data.len() || name_end > offset + record_len {
+        return Err(ReaperError::UsnParse("V3 filename extends beyond record".into()));
     }
     let name = decode_utf16le(&data[name_start..name_end]);
     let extension = extract_extension_dotted(&name);
@@ -341,43 +384,64 @@ fn skip_zeros(data: &[u8], mut offset: usize) -> usize {
     offset
 }
 
-/// Decode UTF-16LE bytes to a String without intermediate Vec allocation.
-fn decode_utf16le(data: &[u8]) -> String {
-    // Use a stack buffer for small filenames (up to 128 chars covers 99%+ of cases)
-    let char_count = data.len() / 2;
-    if char_count <= 128 {
-        let mut buf = [0u16; 128];
-        for (i, chunk) in data.chunks_exact(2).enumerate() {
-            buf[i] = u16::from_le_bytes([chunk[0], chunk[1]]);
-        }
-        String::from_utf16_lossy(&buf[..char_count])
-    } else {
-        let u16s: Vec<u16> = data
-            .chunks_exact(2)
-            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
-            .collect();
-        String::from_utf16_lossy(&u16s)
+// Little-endian byte readers and UTF-16LE decoding are shared via `super::bytes`.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// "AB" in UTF-16LE.
+    const AB: [u8; 4] = [0x41, 0x00, 0x42, 0x00];
+
+    fn v2_record(record_len: u32, fnl: u16, fno: u16, name: &[u8], buf_len: usize) -> Vec<u8> {
+        let mut b = vec![0u8; buf_len];
+        b[0..4].copy_from_slice(&record_len.to_le_bytes());
+        b[4..6].copy_from_slice(&2u16.to_le_bytes());
+        b[56..58].copy_from_slice(&fnl.to_le_bytes());
+        b[58..60].copy_from_slice(&fno.to_le_bytes());
+        let ns = fno as usize;
+        b[ns..ns + name.len()].copy_from_slice(name);
+        b
     }
-}
 
-// Inline helper functions for reading little-endian values directly from byte slices.
+    fn v3_record(record_len: u32, fnl: u16, fno: u16, name: &[u8], buf_len: usize) -> Vec<u8> {
+        let mut b = vec![0u8; buf_len];
+        b[0..4].copy_from_slice(&record_len.to_le_bytes());
+        b[4..6].copy_from_slice(&3u16.to_le_bytes());
+        b[72..74].copy_from_slice(&fnl.to_le_bytes());
+        b[74..76].copy_from_slice(&fno.to_le_bytes());
+        let ns = fno as usize;
+        b[ns..ns + name.len()].copy_from_slice(name);
+        b
+    }
 
-#[inline(always)]
-fn read_u16_le(data: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes([data[offset], data[offset + 1]])
-}
+    #[test]
+    fn v2_parses_valid_record() {
+        let b = v2_record(64, 4, 60, &AB, 64);
+        let r = parse_usn_v2(&b, 0, 64).expect("valid v2");
+        assert_eq!(r.name, "AB");
+    }
 
-#[inline(always)]
-fn read_u32_le(data: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([data[offset], data[offset + 1], data[offset + 2], data[offset + 3]])
-}
+    #[test]
+    fn v2_rejects_name_beyond_record() {
+        // Name would extend past record_len (62) into the next record, though the
+        // buffer itself is large enough — must be rejected, not misparsed.
+        let b = v2_record(62, 8, 60, &AB, 128);
+        assert!(parse_usn_v2(&b, 0, 62).is_err());
+    }
 
-#[inline(always)]
-fn read_u64_le(data: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap())
-}
+    #[test]
+    fn v3_rejects_record_len_below_header() {
+        // record_len 70 < 76-byte V3 header. Buffer is large so only the
+        // record_len gate can trigger the rejection.
+        let b = v3_record(70, 0, 76, &[], 128);
+        assert!(parse_usn_v3(&b, 0, 70).is_err());
+    }
 
-#[inline(always)]
-fn read_i64_le(data: &[u8], offset: usize) -> i64 {
-    i64::from_le_bytes(data[offset..offset + 8].try_into().unwrap())
+    #[test]
+    fn v3_parses_valid_record() {
+        let b = v3_record(80, 4, 76, &AB, 80);
+        let r = parse_usn_v3(&b, 0, 80).expect("valid v3");
+        assert_eq!(r.name, "AB");
+    }
 }

@@ -10,7 +10,10 @@ use crate::core::types::Result;
 use super::MftArgs;
 
 pub fn run(args: MftArgs) -> Result<()> {
-    let output = args.output.unwrap_or_else(|| super::default_output_name("MFT"));
+    let output = args
+        .output
+        .unwrap_or_else(|| super::default_output_name("MFT", args.format.extension()));
+    super::ensure_writable(&output, args.force)?;
 
     eprintln!(
         "ResidentReaper - Parsing $MFT: {}",
@@ -28,18 +31,16 @@ pub fn run(args: MftArgs) -> Result<()> {
             .progress_chars("=>-"),
     );
 
-    // Set up CSV writer
+    // Set up the output writer (CSV or JSON)
     let file = File::create(&output)?;
     let buf_writer = BufWriter::with_capacity(256 * 1024, file);
-    let mut csv_writer = csv::Writer::from_writer(buf_writer);
+    let mut writer = super::output::RowWriter::new(args.format, buf_writer);
 
     let mut count: u64 = 0;
 
     mft_parser::parse_mft_entries(&args.file, args.allocated_only, |info| {
         let row: MftCsvRow = info.into();
-        csv_writer.serialize(&row).map_err(|e| {
-            crate::core::types::ReaperError::Csv(e.to_string())
-        })?;
+        writer.serialize(&row)?;
 
         count += 1;
         if count % 1000 == 0 {
@@ -49,17 +50,15 @@ pub fn run(args: MftArgs) -> Result<()> {
         Ok(())
     })?;
 
-    csv_writer.flush().map_err(|e| {
-        crate::core::types::ReaperError::Io(e)
-    })?;
+    writer.flush()?;
 
     pb.finish_with_message("done");
 
-    eprintln!(
+    super::color::success(&format!(
         "Complete. {} entries written to {}",
         count,
         output.display()
-    );
+    ));
 
     Ok(())
 }

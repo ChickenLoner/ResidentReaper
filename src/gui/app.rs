@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 
 use eframe::egui;
 
@@ -51,6 +52,9 @@ pub struct ResidentHunterApp {
 
     // Background work
     parse_rx: Option<mpsc::Receiver<ParseMessage>>,
+    cancel_flag: Arc<AtomicBool>,
+    /// entries count at the last live refilter, to batch re-sorts during a scan
+    last_render_count: usize,
 
     // Status message
     status_message: String,
@@ -69,6 +73,8 @@ impl ResidentHunterApp {
             sort_column: SortColumn::default(),
             sort_ascending: true,
             parse_rx: None,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            last_render_count: 0,
             status_message: String::from("Ready. Open an $MFT file to begin scanning."),
         };
 
@@ -86,6 +92,8 @@ impl ResidentHunterApp {
         self.filtered_indices.clear();
         self.sorted_indices.clear();
         self.selected.clear();
+        self.last_render_count = 0;
+        self.cancel_flag.store(false, Ordering::Relaxed);
         self.parse_state = ParseState::Parsing {
             progress: 0.0,
             entries_found: 0,
@@ -93,6 +101,7 @@ impl ResidentHunterApp {
 
         let (tx, rx) = mpsc::channel();
         self.parse_rx = Some(rx);
+        let cancel = Arc::clone(&self.cancel_flag);
 
         std::thread::spawn(move || {
             let result = crate::core::resident::scan_resident_data(
@@ -103,6 +112,7 @@ impl ResidentHunterApp {
                 |current, total| {
                     let _ = tx.send(ParseMessage::Progress(current, total));
                 },
+                &cancel,
             );
 
             match result {
@@ -196,6 +206,13 @@ impl eframe::App for ResidentHunterApp {
         // Request repaint during parsing
         if matches!(self.parse_state, ParseState::Parsing { .. }) {
             ctx.request_repaint();
+
+            // Live-render partial results as they stream in, batched to bound
+            // re-sort cost (the table would otherwise stay blank until Done).
+            if self.entries.len() >= self.last_render_count + 256 {
+                self.last_render_count = self.entries.len();
+                self.refilter();
+            }
         }
 
         // Top panel: file open + status
@@ -249,6 +266,14 @@ impl eframe::App for ResidentHunterApp {
                     ParseState::Error(e) => {
                         ui.colored_label(egui::Color32::RED, format!("Error: {}", e));
                     }
+                }
+
+                // Stop button while a scan is running (partial results are kept)
+                if matches!(self.parse_state, ParseState::Parsing { .. })
+                    && ui.button("Stop").clicked()
+                {
+                    self.cancel_flag.store(true, Ordering::Relaxed);
+                    self.status_message = "Stopping scan...".to_string();
                 }
             });
 
@@ -342,8 +367,27 @@ impl eframe::App for ResidentHunterApp {
             });
         });
 
-        // Central panel: table
+        // Central panel: table (or a contextual empty-state when there's nothing to show)
         egui::CentralPanel::default().show(ctx, |ui| {
+            if self.sorted_indices.is_empty() {
+                let msg = match &self.parse_state {
+                    ParseState::Idle => "Open an $MFT file to scan for resident data.",
+                    ParseState::Parsing { .. } => "Scanning\u{2026}",
+                    ParseState::Done { .. } => {
+                        if self.entries.is_empty() {
+                            "No resident data found in this $MFT."
+                        } else {
+                            "No entries match the current filters."
+                        }
+                    }
+                    ParseState::Error(_) => "Scan failed \u{2014} see the status bar above.",
+                };
+                ui.centered_and_justified(|ui| {
+                    ui.weak(msg);
+                });
+                return;
+            }
+
             let prev_sort_col = self.sort_column;
             let prev_sort_asc = self.sort_ascending;
 

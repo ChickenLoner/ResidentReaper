@@ -65,6 +65,9 @@ ResidentReaper mft -f $MFT -o mft_output.csv
 
 # Allocated entries only
 ResidentReaper mft -f $MFT --allocated-only
+
+# JSON output instead of CSV (newline-delimited, one record per line)
+ResidentReaper mft -f $MFT --format json
 ```
 
 ### Parse $J (USN Journal) to CSV
@@ -113,7 +116,9 @@ The GUI lets you:
 | `--allocated-only` | Only output allocated (in-use) MFT entries (mft mode) |
 | `-m, --mft <path>` | Provide $MFT to supplement rewind and output MFT CSV (usn mode) |
 | `--raw` | Disable rewind — use MFT-only path resolution (usn mode) |
-| `-v, --verbose` | Increase logging verbosity |
+| `--format <csv\|json>` | Output format: `csv` (MFTECmd-compatible, default) or `json` (newline-delimited, `.jsonl`) — mft/usn modes |
+| `--force` | Overwrite an existing output file instead of refusing |
+| `-v, --verbose` | Increase logging verbosity (`-v` info, `-vv` debug, `-vvv` trace); `RUST_LOG` overrides |
 
 ### Default Output Filenames
 

@@ -8,7 +8,7 @@ use crate::core::mft_csv::MftCsvRow;
 use crate::core::mft_parser;
 use crate::core::types::Result;
 use crate::core::usn_csv::UsnCsvRow;
-use crate::core::usn_parser::{self, UsnPathEntry};
+use crate::core::usn_parser::{self, UsnPathEntry, UsnRecord};
 
 use super::UsnArgs;
 
@@ -66,6 +66,47 @@ fn resolve_full_path(
     format!(".\\PathUnknown\\Directory with ID 0x{:08X}-{:08X}", entry, seq)
 }
 
+/// Seed a directory allocation from the final MFT state, keeping its parent reference
+/// rather than a flattened path so ancestor renames can be rewound.
+fn seed_directory(
+    state: &mut HashMap<(u64, u16), UsnPathEntry>,
+    entry: u64,
+    sequence: u16,
+    in_use: bool,
+    directory: UsnPathEntry,
+) {
+    // A freed record has already advanced its sequence number.
+    let sequence = if in_use { sequence } else { sequence.wrapping_sub(1) };
+    state.entry((entry, sequence)).or_insert(directory);
+}
+
+/// Resolve the record and update the historical state for the next (older) event.
+fn rewind_record(
+    record: &UsnRecord,
+    rewind_map: &mut HashMap<(u64, u16), UsnPathEntry>,
+    mft_paths: &[Option<PathInfo>],
+) -> String {
+    let path = resolve_full_path(
+        record.parent_entry_number,
+        record.parent_sequence_number,
+        rewind_map,
+        mft_paths,
+        64,
+    );
+    let key = (record.entry_number, record.sequence_number);
+    let entry = || UsnPathEntry {
+        name: record.name.clone(),
+        parent_entry_number: record.parent_entry_number,
+        parent_sequence_number: record.parent_sequence_number,
+    };
+    if record.reason & RENAME_OLD_NAME != 0 {
+        rewind_map.insert(key, entry());
+    } else {
+        rewind_map.entry(key).or_insert_with(entry);
+    }
+    path
+}
+
 pub fn run(args: UsnArgs) -> Result<()> {
     let auto_named = args.output.is_none();
     let output = args
@@ -82,6 +123,7 @@ pub fn run(args: UsnArgs) -> Result<()> {
     }
 
     // Optionally parse MFT: build parent path lookup AND write MFT CSV
+    let mut mft_rewind_seed = HashMap::new();
     let parent_paths: Vec<Option<PathInfo>> = if let Some(ref mft_path) = args.mft {
         eprintln!("Loading $MFT for path resolution: {}", mft_path.display());
 
@@ -106,6 +148,19 @@ pub fn run(args: UsnArgs) -> Result<()> {
         let mut mft_count: u64 = 0;
 
         mft_parser::parse_mft_entries(mft_path, false, |info| {
+            if !args.raw && info.is_directory && !info.is_ads {
+                seed_directory(
+                    &mut mft_rewind_seed,
+                    info.entry_number,
+                    info.sequence_number,
+                    info.in_use,
+                    UsnPathEntry {
+                        name: info.file_name.clone(),
+                        parent_entry_number: info.parent_entry_number,
+                        parent_sequence_number: info.parent_sequence_number,
+                    },
+                );
+            }
             if !info.is_ads {
                 let idx = info.entry_number as usize;
                 if idx < path_vec.len() {
@@ -197,43 +252,13 @@ pub fn run(args: UsnArgs) -> Result<()> {
                 .progress_chars("=>-"),
         );
 
-        let mut rewind_map: HashMap<(u64, u16), UsnPathEntry> = HashMap::new();
+        let mut rewind_map = mft_rewind_seed;
         let mut paths = vec![String::new(); n];
 
         for i in (0..n).rev() {
             let record = &records[i];
 
-            // Resolve parent path BEFORE updating the map for this record.
-            // The map reflects state from records [i+1..n], i.e. what happened
-            // AFTER the current event — which is what was true at the moment of event i.
-            paths[i] = resolve_full_path(
-                record.parent_entry_number,
-                record.parent_sequence_number,
-                &rewind_map,
-                &parent_paths,
-                64,
-            );
-
-            // Update map to expose pre-event name for chronologically earlier records.
-            let key = (record.entry_number, record.sequence_number);
-            if record.reason & RENAME_OLD_NAME != 0 {
-                // This record IS the old-name event: overwrite so earlier records
-                // see the name that existed before this rename.
-                rewind_map.insert(key, UsnPathEntry {
-                    name: record.name.clone(),
-                    parent_entry_number: record.parent_entry_number,
-                    parent_sequence_number: record.parent_sequence_number,
-                });
-            } else {
-                // Only insert if not yet seen: first insertion going backwards = most
-                // recent state, which is the name at the time of all prior events
-                // (unless a later RenameOldName overwrites it).
-                rewind_map.entry(key).or_insert_with(|| UsnPathEntry {
-                    name: record.name.clone(),
-                    parent_entry_number: record.parent_entry_number,
-                    parent_sequence_number: record.parent_sequence_number,
-                });
-            }
+            paths[i] = rewind_record(record, &mut rewind_map, &parent_paths);
 
             let processed = n - i;
             if processed % 10_000 == 0 {
@@ -327,5 +352,70 @@ fn derive_mft_output_path(
             .unwrap_or("csv");
         let mft_name = format!("{}_MFT_Output.{}", stem, ext);
         usn_output.with_file_name(mft_name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn directory(name: &str, parent: u64, parent_seq: u16) -> UsnPathEntry {
+        UsnPathEntry {
+            name: name.to_string(),
+            parent_entry_number: parent,
+            parent_sequence_number: parent_seq,
+        }
+    }
+
+    fn event(name: &str, entry: u64, parent: u64, parent_seq: u16, reason: u32) -> UsnRecord {
+        UsnRecord {
+            name: name.to_string(),
+            extension: String::new(),
+            entry_number: entry,
+            sequence_number: 1,
+            parent_entry_number: parent,
+            parent_sequence_number: parent_seq,
+            usn: 0,
+            timestamp: 0,
+            reason,
+            source_info: 0,
+            security_id: 0,
+            file_attributes: 0,
+            offset_to_data: 0,
+        }
+    }
+
+    #[test]
+    fn rewind_renamed_ancestor_of_mft_only_directory() {
+        let mut state = HashMap::new();
+        seed_directory(&mut state, 10, 1, true, directory("New", 5, 5));
+        seed_directory(&mut state, 11, 1, true, directory("Child", 10, 1));
+
+        let mut flat: Vec<Option<PathInfo>> = (0..12).map(|_| None).collect();
+        flat[11] = Some(PathInfo {
+            path: r".\New\Child".to_string(),
+            sequence_number: 1,
+        });
+
+        // The child directory has no journal records of its own.
+        let after = event("after.txt", 21, 11, 1, 1);
+        let new = event("New", 10, 5, 5, 0x2000);
+        let old = event("Old", 10, 5, 5, RENAME_OLD_NAME);
+        let before = event("before.txt", 20, 11, 1, 1);
+
+        assert_eq!(rewind_record(&after, &mut state, &flat), r".\New\Child");
+        rewind_record(&new, &mut state, &flat);
+        rewind_record(&old, &mut state, &flat);
+        assert_eq!(rewind_record(&before, &mut state, &flat), r".\Old\Child");
+    }
+
+    #[test]
+    fn rewind_seeds_deleted_directory_with_previous_sequence() {
+        let mut state = HashMap::new();
+        seed_directory(&mut state, 10, 2, false, directory("Deleted", 5, 5));
+        assert_eq!(resolve_full_path(10, 1, &state, &[], 64), r".\Deleted");
+        assert!(!state.contains_key(&(10, 2)));
+        seed_directory(&mut state, 11, 0, false, directory("Wrapped", 5, 5));
+        assert_eq!(resolve_full_path(11, u16::MAX, &state, &[], 64), r".\Wrapped");
     }
 }

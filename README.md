@@ -24,13 +24,13 @@ It operates in three modes:
 
 | Mode | Description |
 |------|-------------|
-| **`mft`** | Parses `$MFT` to CSV with output compatible with MFTECmd (99.997% cell accuracy, identical row counts). |
-| **`usn`** | Parses `$J` (USN Journal) to CSV with MFTECmd-compatible output. Performs **USN Rewind** by default — reconstructs historically accurate parent paths at the time of each event, resolving entries MFTECmd shows as `PathUnknown`. Optionally supplements with `$MFT` for entries absent from the journal. |
+| **`mft`** | Parses `$MFT` to CSV using the legacy MFTECmd-compatible schema. |
+| **`usn`** | Parses `$J` (USN Journal) to CSV with MFTECmd-compatible output. Performs **USN Rewind** by default to reconstruct historical parent paths. With `$MFT`, seeds directory relationships for entries absent from the journal. |
 | **`hunt`** | GUI mode — scans MFT entries for resident data (files stored inline), browse/filter/export them with inline hex viewer. |
 
 ### MFTECmd Compatibility
 
-ResidentReaper's CSV output is designed to be a drop-in replacement for MFTECmd:
+ResidentReaper targets MFTECmd-compatible output. The figures below are from the previous comparison, not a validation against MFTECmd 2026.10.1. The upstream schema and rewind behavior have since changed; see [upstream compatibility notes](UPSTREAM_COMPATIBILITY.md).
 
 | Metric | $MFT | $J (USN Journal) |
 |--------|------|-------------------|
@@ -41,7 +41,7 @@ ResidentReaper's CSV output is designed to be a drop-in replacement for MFTECmd:
 | Forensic flags | SI<FN, uSecZeros, Copied | N/A |
 | ADS detection | Zone.Identifier extraction | N/A |
 
-*Remaining differences are in the SourceFile column format only — forensic data is identical.
+*The previous comparison attributed the remaining differences to the SourceFile format. This does not establish equivalence on other evidence or newer upstream versions.
 
 ## Download
 
@@ -86,7 +86,7 @@ ResidentReaper usn -f $J -o usn.csv -m $MFT
 ResidentReaper usn -f $J -m $MFT --raw
 ```
 
-**USN Rewind** (default) walks the journal in reverse chronological order to reconstruct where files actually were at the time of each event — not just their current location. This resolves paths for deleted, renamed, and reallocated entries that MFTECmd marks as `PathUnknown`.
+**USN Rewind** (default) walks the journal in reverse chronological order to reconstruct where files actually were at the time of each event — not just their current location. This can resolve paths for deleted, renamed, and reallocated entries that a current-state-only lookup cannot resolve. MFTECmd 2026.10.1 also supports journal rewind.
 
 When `-m` / `--mft` is provided, the MFT supplements rewind by filling in entries that never appeared in the journal. A full MFT CSV is also written alongside the USN output.
 

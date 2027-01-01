@@ -155,7 +155,14 @@ where
 {
     let file = std::fs::File::open(usn_path)?;
     let mmap = unsafe { Mmap::map(&file)? };
-    let data = &mmap[..];
+    parse_usn_bytes(&mmap[..], &mut callback, &mut progress)
+}
+
+fn parse_usn_bytes<F, P>(data: &[u8], mut callback: F, mut progress: P) -> Result<ParseStats>
+where
+    F: FnMut(UsnRecord) -> Result<()>,
+    P: FnMut(usize, usize),
+{
     let len = data.len();
 
     let mut offset: usize = 0;
@@ -175,9 +182,17 @@ where
         // Read record length
         let record_len = read_u32_le(data, offset) as usize;
 
-        // If record_len is 0, skip to next non-zero region
+        // Skip genuine sparse padding. A zero length with nonzero bytes in
+        // the first aligned block is malformed; force forward progress.
         if record_len == 0 {
-            offset = skip_zeros(data, offset);
+            let next = skip_zeros(data, offset);
+            if next == offset {
+                stats.skipped += 1;
+                offset += 8;
+                offset = skip_zeros(data, offset);
+            } else {
+                offset = next;
+            }
             continue;
         }
 
@@ -413,6 +428,32 @@ mod tests {
         let ns = fno as usize;
         b[ns..ns + name.len()].copy_from_slice(name);
         b
+    }
+
+    #[test]
+    fn journal_recovers_from_zero_length_nonzero_header() {
+        let mut b = vec![0u8; 8];
+        b[4..6].copy_from_slice(&2u16.to_le_bytes());
+        b.extend(v2_record(64, 4, 60, &AB, 64));
+        let mut names = Vec::new();
+        let stats = parse_usn_bytes(&b, |r| {
+            names.push(r.name);
+            Ok(())
+        }, |_, _| {}).expect("journal parses");
+        assert_eq!(names, vec!["AB".to_string()]);
+        assert_eq!(stats.parsed, 1);
+        assert_eq!(stats.skipped, 1);
+    }
+
+    #[test]
+    fn journal_skips_sparse_padding_without_counting_corruption() {
+        let record = v2_record(64, 4, 60, &AB, 64);
+        let mut b = record.clone();
+        b.extend(vec![0u8; 4096]);
+        b.extend(record);
+        let stats = parse_usn_bytes(&b, |_| Ok(()), |_, _| {}).expect("journal parses");
+        assert_eq!(stats.parsed, 2);
+        assert_eq!(stats.skipped, 0);
     }
 
     #[test]
